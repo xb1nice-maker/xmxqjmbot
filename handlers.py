@@ -84,12 +84,17 @@ async def check_user_membership(
     return False
 
 def get_main_keyboard(user_role: str, user_id: int = 0):
-    keyboard = [
-        [KeyboardButton("📦 多文件打包模式"), KeyboardButton("🔍 我上传的文件码")],
-        [KeyboardButton("☕️ 赞助机器人")]
-    ]
+    # 普通用户只保留查询自己的文件码和赞助入口；上传/打包入口仅管理员可见。
     if is_admin_user(user_id, user_role):
-        keyboard[1].append(KeyboardButton("⚙️ 管理员功能"))
+        keyboard = [
+            [KeyboardButton("📦 多文件打包模式"), KeyboardButton("🔍 我上传的文件码")],
+            [KeyboardButton("☕️ 赞助机器人"), KeyboardButton("⚙️ 管理员功能")]
+        ]
+    else:
+        keyboard = [
+            [KeyboardButton("🔍 我上传的文件码")],
+            [KeyboardButton("☕️ 赞助机器人")]
+        ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 def get_packing_keyboard(protect_status: bool = False):
@@ -132,6 +137,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["pack_protect"] = False  
     context.user_data["packing_progress_msg_id"] = None
     await asyncio.to_thread(db.add_user_if_not_exists, user_id)
+    context.user_data["_db_user_registered"] = True
 
     welcome_text = (
         "👋 **欢迎使用小马星球专属解码机器人！**\n"
@@ -142,8 +148,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "2. 一经发现违规使用，将**永久封禁账号**并清空全部文件！\n"
         "-----------------------------------\n\n"
         "💡 **快捷操作说明：**\n"
-        "• **单文件**：直接发给我，我会立刻给你返回 7 位表情提取码！\n"
-        "• **多文件**：点击【📦 多文件打包模式】，发完后点击完成打包。\n\n"
+        "• **普通用户**：输入 7 位表情提取码即可提取文件，也可查询自己的文件码。\n"
+        "• **管理员**：可直接上传单文件，或使用多文件打包模式生成提取码。\n\n"
         "👇 请选择下方的功能按钮，或直接发送 7 位表情提取码取件："
     )
 
@@ -193,9 +199,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text = update.message.text.strip()
-    await asyncio.to_thread(db.add_user_if_not_exists, user_id)
+    if not context.user_data.get("_db_user_registered"):
+        await asyncio.to_thread(db.add_user_if_not_exists, user_id)
+        context.user_data["_db_user_registered"] = True
 
     state = context.user_data.get("admin_state")
+    if state and not is_admin_user(user_id, role):
+        context.user_data["admin_state"] = None
+        state = None
 
     # 统一处理 Emoji 变体选择符和空白，避免按钮文字看起来相同但字符串不完全相同。
     normalized_text = text.replace("\ufe0f", "").strip()
@@ -256,18 +267,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["admin_state"] = None
         new_token = text
         
+        temp_bot = Bot(token=new_token)
         try:
-            temp_bot = Bot(token=new_token)
+            await temp_bot.initialize()
             bot_info = await temp_bot.get_me()
             bot_username = bot_info.username
         except Exception as e:
             await update.message.reply_text(f"❌ **Token 无效或无法连接 Telegram API**\n错误原因: `{e}`", parse_mode="Markdown")
             return
-            
+        finally:
+            try:
+                await temp_bot.shutdown()
+            except Exception:
+                pass
+
         await asyncio.to_thread(db.save_cloned_bot, new_token, user_id, bot_username)
-        
         from bot import start_single_cloned_bot
-        asyncio.create_task(start_single_cloned_bot(new_token))
+        started = await start_single_cloned_bot(new_token)
+        if not started:
+            await update.message.reply_text("⚠️ Token 已保存，但克隆机器人启动失败。请检查 Render 日志后再处理。")
+            return
         
         await update.message.reply_text(
             f"✅ **克隆机器人添加成功并已在后台启动！**\n\n"
@@ -383,6 +402,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "📦 多文件打包模式":
+        if not is_admin_user(user_id, role):
+            await update.message.reply_text("❌ 多文件打包仅限管理员使用。")
+            return
         context.user_data["packing_mode"] = True
         context.user_data["pack_files"] = []
         context.user_data["pack_protect"] = False
@@ -400,6 +422,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     elif text.startswith("🛡️ 防转发保护:"):
+        if not is_admin_user(user_id, role):
+            await update.message.reply_text("❌ 此功能仅限管理员使用。")
+            return
         if not context.user_data.get("packing_mode"):
             await update.message.reply_text("⚠️ 当前未处于打包模式。")
             return
@@ -416,6 +441,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     elif text == "✅ 完成打包并生成提取码":
+        if not is_admin_user(user_id, role):
+            await update.message.reply_text("❌ 多文件打包仅限管理员使用。")
+            return
         if not context.user_data.get("packing_mode"):
             await update.message.reply_text("⚠️ 当前未处于打包模式。", reply_markup=get_main_keyboard(role, user_id))
             return
@@ -445,6 +473,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     elif text == "❌ 取消打包":
+        if not is_admin_user(user_id, role):
+            context.user_data["packing_mode"] = False
+            context.user_data["pack_files"] = []
+            await update.message.reply_text("❌ 你没有正在进行的管理员打包任务。")
+            return
         context.user_data["packing_mode"] = False
         context.user_data["pack_files"] = []
         context.user_data["pack_protect"] = False
@@ -553,7 +586,9 @@ async def handle_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ 抱歉，本机器人**仅限管理员**上传文件包。\n\n普通用户只能通过输入提取码来下载文件哦！")
         return
 
-    await asyncio.to_thread(db.add_user_if_not_exists, user_id)
+    if not context.user_data.get("_db_user_registered"):
+        await asyncio.to_thread(db.add_user_if_not_exists, user_id)
+        context.user_data["_db_user_registered"] = True
     msg = update.message
     
     file_type = "document"
@@ -646,80 +681,75 @@ async def start_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE, br
     await update.message.reply_text(f"✅ 广播完毕！成功: `{success}`, 失败: `{failed}`", parse_mode="Markdown")
 
 async def render_my_files_page(update, context, user_id, page=1, is_new_message=False):
-    packs = await asyncio.to_thread(db.get_user_packs, user_id)
-    if not packs:
+    per_page = 5
+    requested_page = max(1, int(page))
+    result = await asyncio.to_thread(db.get_user_packs_page, user_id, requested_page, per_page)
+    total = result["total"]
+    if total <= 0:
         text = "📂 你当前还没有上传过任何文件。"
         if is_new_message: await update.message.reply_text(text)
         else: await update.callback_query.edit_message_text(text)
         return
 
-    per_page = 5
-    total_pages = math.ceil(len(packs) / per_page)
-    page = max(1, min(page, total_pages))
-    start_idx = (page - 1) * per_page
-    current_packs = packs[start_idx:start_idx + per_page]
-
+    total_pages = math.ceil(total / per_page)
+    page = max(1, min(requested_page, total_pages))
+    if page != requested_page:
+        result = await asyncio.to_thread(db.get_user_packs_page, user_id, page, per_page)
+    current_packs = result["items"]
     msg_text = f"📁 **我的文件码管理 (第 {page}/{total_pages} 页)**\n\n"
     inline_keyboard = []
-
     for item in current_packs:
         code, count = item["code"], item["count"]
         protect = item.get("protect_content", False)
         protect_label = "🔒 开启" if protect else "🔓 关闭"
         toggle_label = "🔓 关闭保护" if protect else "🔒 开启保护"
-        
         msg_text += f"• 表情码：`{code}` | 包含 {count} 个 | 防转发: `{protect_label}`\n"
         inline_keyboard.append([
-            InlineKeyboardButton(f"📥 提取", callback_data=f"get_{code}"),
+            InlineKeyboardButton("📥 提取", callback_data=f"get_{code}"),
             InlineKeyboardButton(toggle_label, callback_data=f"toggle_{code}_{page}"),
-            InlineKeyboardButton(f"🗑️ 删除", callback_data=f"del_{code}_{page}")
+            InlineKeyboardButton("🗑️ 删除", callback_data=f"del_{code}_{page}")
         ])
-
     nav_row = []
     if page > 1: nav_row.append(InlineKeyboardButton("⬅️ 上一页", callback_data=f"page_{page-1}"))
     if page < total_pages: nav_row.append(InlineKeyboardButton("下一页 ➡️", callback_data=f"page_{page+1}"))
     if nav_row: inline_keyboard.append(nav_row)
-
     markup = InlineKeyboardMarkup(inline_keyboard)
     if is_new_message: await update.message.reply_text(msg_text, reply_markup=markup, parse_mode="Markdown")
     else: await update.callback_query.edit_message_text(msg_text, reply_markup=markup, parse_mode="Markdown")
 
+
 async def render_admin_global_packs_page(update, context, page=1, is_new_message=False):
-    all_packs = await asyncio.to_thread(db.get_all_global_packs)
-    if not all_packs:
+    per_page = 5
+    requested_page = max(1, int(page))
+    result = await asyncio.to_thread(db.get_all_global_packs_page, requested_page, per_page)
+    total = result["total"]
+    if total <= 0:
         text = "🗄️ 全局文件码库为空。"
         if is_new_message: await update.message.reply_text(text)
         else: await update.callback_query.edit_message_text(text)
         return
-
-    per_page = 5
-    total_pages = math.ceil(len(all_packs) / per_page)
-    page = max(1, min(page, total_pages))
-    start_idx = (page - 1) * per_page
-    current_packs = all_packs[start_idx:start_idx + per_page]
-
-    msg_text = f"👑 **管理员专属 - 全局文件码数据库 (第 {page}/{total_pages} 页)**\n"
-    msg_text += f"📊 系统的文件码总数：`{len(all_packs)}` 个\n\n"
-
+    total_pages = math.ceil(total / per_page)
+    page = max(1, min(requested_page, total_pages))
+    if page != requested_page:
+        result = await asyncio.to_thread(db.get_all_global_packs_page, page, per_page)
+    current_packs = result["items"]
+    msg_text = f"👑 **管理员专属 - 全局文件码数据库 (第 {page}/{total_pages} 页)**\n📊 系统的文件码总数：`{total}` 个\n\n"
     inline_keyboard = []
     for item in current_packs:
         owner, code, count = item["owner_id"], item["code"], item["count"]
         protect = item.get("protect_content", False)
         protect_label = "🔒 开启" if protect else "🔓 关闭"
         toggle_label = "🔓 关闭保护" if protect else "🔒 开启保护"
-
         msg_text += f"👤 **用户 ID:** `{owner}`\n└ 提取码: `{code}` | 文件数: `{count}` | 防转发: `{protect_label}`\n\n"
         inline_keyboard.append([
-            InlineKeyboardButton(f"📥 提取", callback_data=f"get_{code}"),
+            InlineKeyboardButton("📥 提取", callback_data=f"get_{code}"),
             InlineKeyboardButton(toggle_label, callback_data=f"adm_toggle_{code}_{page}"),
-            InlineKeyboardButton(f"🚫 删码", callback_data=f"adm_del_{code}_{page}")
+            InlineKeyboardButton("🚫 删码", callback_data=f"adm_del_{code}_{page}")
         ])
-
     nav_row = []
     if page > 1: nav_row.append(InlineKeyboardButton("⬅️ 上一页", callback_data=f"adm_page_{page-1}"))
     if page < total_pages: nav_row.append(InlineKeyboardButton("下一页 ➡️", callback_data=f"adm_page_{page+1}"))
     if nav_row: inline_keyboard.append(nav_row)
-
     markup = InlineKeyboardMarkup(inline_keyboard)
     if is_new_message: await update.message.reply_text(msg_text, reply_markup=markup, parse_mode="Markdown")
     else: await update.callback_query.edit_message_text(msg_text, reply_markup=markup, parse_mode="Markdown")
@@ -890,13 +920,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "请把你在 @BotFather 那里新申请到的 **Bot Token** 直接发送给我：",
                 parse_mode="Markdown"
             )
+        else:
+            await query.message.reply_text("⛔ 权限不足")
         return
 
     if data.startswith("clone_del_"):
         if is_admin:
-            token_to_del = data.replace("clone_del_", "")
+            token_to_del = data[len("clone_del_"):]
+            from bot import stop_single_cloned_bot
+            await stop_single_cloned_bot(token_to_del)
             await asyncio.to_thread(db.delete_cloned_bot, token_to_del)
-            await query.message.reply_text("✅ 已从数据库移除该克隆 Bot 配置。（重启服务器后将彻底停止运行）", parse_mode="Markdown")
+            await query.message.reply_text("✅ 已删除克隆 Bot 配置，并尝试停止正在运行的实例。", parse_mode="Markdown")
+        else:
+            await query.message.reply_text("⛔ 权限不足")
         return
 
     if data.startswith("remove_admin_"):
@@ -920,7 +956,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "cancel_clear_all":
-        await query.message.edit_text("❌ 已取消清空操作。")
+        if is_admin:
+            await query.message.edit_text("❌ 已取消清空操作。")
+        else:
+            await query.message.reply_text("⛔ 权限不足")
         return
 
     if data.startswith("sendpage_") and not is_admin:
@@ -956,10 +995,13 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("toggle_"):
         _, code, current_page = data.split("_")
         pack = await asyncio.to_thread(db.get_pack_by_code, code)
-        if pack:
+        if pack and int(pack.get("owner_id") or 0) == user_id:
             new_status = not pack.get("protect_content", False)
-            await asyncio.to_thread(db.update_pack_protect_status, code, new_status)
-            await query.message.reply_text(f"✅ 提取码 `{code}` 的防转发保护已更新为：`{'开启' if new_status else '关闭'}`", parse_mode="Markdown")
+            changed = await asyncio.to_thread(db.update_user_pack_protect_status, user_id, code, new_status)
+            if changed:
+                await query.message.reply_text(f"✅ 提取码 `{code}` 的防转发保护已更新为：`{'开启' if new_status else '关闭'}`", parse_mode="Markdown")
+        else:
+            await query.message.reply_text("❌ 操作失败：该提取码不属于你，或已经不存在。")
         await render_my_files_page(update, context, user_id=user_id, page=int(current_page))
 
     elif data.startswith("adm_toggle_"):

@@ -451,6 +451,109 @@ def update_pack_protect_status(code: str, protect_status: bool):
     finally:
         release_connection(conn)
 
+
+
+def get_user_packs_page(user_id: int, page: int = 1, per_page: int = 5):
+    """只读取用户当前页的提取码，避免每次翻页扫描并解析全部历史文件包。"""
+    conn = get_connection()
+    try:
+        page = max(1, int(page)); per_page = max(1, min(int(per_page), 50))
+        offset = (page - 1) * per_page
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS total FROM file_bundles WHERE user_id = %s;", (int(user_id),))
+            total = int(cur.fetchone()["total"])
+            cur.execute("""
+                SELECT code, files, file_id, file_count, protect_content
+                FROM file_bundles WHERE user_id = %s
+                ORDER BY created_at DESC LIMIT %s OFFSET %s;
+            """, (int(user_id), per_page, offset))
+            rows = cur.fetchall()
+            result = []
+            for row in rows:
+                raw = row.get("files")
+                if raw:
+                    try: count = len(json.loads(raw) if isinstance(raw, str) else raw)
+                    except Exception: count = row.get("file_count") or 0
+                else:
+                    count = row.get("file_count") or (1 if row.get("file_id") else 0)
+                result.append({"code": row["code"], "count": int(count), "protect_content": row.get("protect_content", False)})
+            return {"items": result, "total": total}
+    except Exception as e:
+        logger.error("分页读取用户提取码失败: %s", e)
+        return {"items": [], "total": 0}
+    finally:
+        release_connection(conn)
+
+
+def get_all_global_packs_page(page: int = 1, per_page: int = 5):
+    """只读取全局文件码库当前页，避免全表读取造成管理页面卡顿。"""
+    conn = get_connection()
+    try:
+        page = max(1, int(page)); per_page = max(1, min(int(per_page), 50))
+        offset = (page - 1) * per_page
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS total FROM file_bundles;")
+            total = int(cur.fetchone()["total"])
+            cur.execute("""
+                SELECT code, user_id, files, file_id, file_count, protect_content
+                FROM file_bundles ORDER BY created_at DESC LIMIT %s OFFSET %s;
+            """, (per_page, offset))
+            rows = cur.fetchall()
+            result = []
+            for row in rows:
+                raw = row.get("files")
+                if raw:
+                    try: count = len(json.loads(raw) if isinstance(raw, str) else raw)
+                    except Exception: count = row.get("file_count") or 0
+                else:
+                    count = row.get("file_count") or (1 if row.get("file_id") else 0)
+                result.append({"code": row["code"], "owner_id": row["user_id"], "count": int(count), "protect_content": row.get("protect_content", False)})
+            return {"items": result, "total": total}
+    except Exception as e:
+        logger.error("分页读取全局提取码失败: %s", e)
+        return {"items": [], "total": 0}
+    finally:
+        release_connection(conn)
+
+
+def delete_user_pack(user_id: int, code: str) -> bool:
+    """仅允许删除本人名下的文件码。"""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM file_bundles WHERE code = %s AND user_id = %s RETURNING code;", (code, int(user_id)))
+            deleted = cur.fetchone() is not None
+            if deleted:
+                cur.execute("DELETE FROM user_extractions WHERE code = %s;", (code,))
+                conn.commit()
+            else:
+                conn.rollback()
+            return deleted
+    except Exception as e:
+        logger.error("用户删除自己的提取码失败: %s", e)
+        conn.rollback()
+        return False
+    finally:
+        release_connection(conn)
+
+
+def update_user_pack_protect_status(user_id: int, code: str, protect_status: bool) -> bool:
+    """仅允许修改本人名下文件码的防转发设置。"""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE file_bundles SET protect_content = %s WHERE code = %s AND user_id = %s RETURNING code;", (bool(protect_status), code, int(user_id)))
+            changed = cur.fetchone() is not None
+            conn.commit()
+            return changed
+    except Exception as e:
+        logger.error("用户修改防转发设置失败: %s", e)
+        conn.rollback()
+        return False
+    finally:
+        release_connection(conn)
+
+
 def get_user_packs(user_id: int):
     conn = get_connection()
     try:

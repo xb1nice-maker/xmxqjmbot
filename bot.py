@@ -27,18 +27,21 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL")
 active_cloned_apps = {}
 
 
-def build_bot_application(token: str):
-    """主机器人与克隆机器人共用明确配置的 HTTP 连接池。"""
+def build_bot_application(token: str, is_clone: bool = False):
+    """配置 HTTP 连接池与并发更新，避免单个用户的 10 秒翻页等待堵住所有用户。"""
+    # 克隆 Bot 使用较小连接池，避免每增加一个克隆就占用大量连接与内存。
+    api_pool_size = 8 if is_clone else 20
+    updates_pool_size = 2 if is_clone else 5
     request = HTTPXRequest(
-        connection_pool_size=30, connect_timeout=15.0, read_timeout=30.0,
-        write_timeout=30.0, pool_timeout=15.0
+        connection_pool_size=api_pool_size, connect_timeout=10.0, read_timeout=30.0,
+        write_timeout=30.0, pool_timeout=10.0
     )
     updates_request = HTTPXRequest(
-        connection_pool_size=10, connect_timeout=15.0, read_timeout=45.0,
-        write_timeout=30.0, pool_timeout=15.0
+        connection_pool_size=updates_pool_size, connect_timeout=10.0, read_timeout=45.0,
+        write_timeout=30.0, pool_timeout=10.0
     )
-    return (ApplicationBuilder().token(token).request(request)
-            .get_updates_request(updates_request).build())
+    return (ApplicationBuilder().token(token).concurrent_updates(16)
+            .request(request).get_updates_request(updates_request).build())
 
 async def health_check(request):
     """给 UptimeRobot 用的存活监测接口"""
@@ -49,7 +52,7 @@ async def start_single_cloned_bot(token: str):
     if token in active_cloned_apps:
         return True
     try:
-        clone_app = build_bot_application(token)
+        clone_app = build_bot_application(token, is_clone=True)
         
         clone_app.add_handler(CommandHandler("start", cmd_start))
         clone_app.add_handler(CommandHandler("addadmin", cmd_add_admin))
@@ -63,9 +66,9 @@ async def start_single_cloned_bot(token: str):
         await clone_app.initialize()
         await clone_app.start()
         # 使用极简安全的轮询，并加上超时捕获
+        active_cloned_apps[token] = clone_app
         asyncio.create_task(run_safe_polling(clone_app, token))
         
-        active_cloned_apps[token] = clone_app
         print(f"🤖 成功加载克隆机器人实例: {token[:10]}...")
         return True
     except Exception as e:
@@ -80,6 +83,11 @@ async def run_safe_polling(app, token):
         logger.error(f"⚠️ 克隆机器人 {token[:10]} 轮询中断: {e}")
         if token in active_cloned_apps:
             del active_cloned_apps[token]
+        try:
+            await app.stop()
+            await app.shutdown()
+        except Exception:
+            pass
 
 async def stop_single_cloned_bot(token: str):
     """安全地停止并卸载一个克隆机器人"""
@@ -142,6 +150,7 @@ def main():
         
         async def run_webhook():
             await app.initialize()
+            await app.start()
             await app.bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
             
             web_app = web.Application()
@@ -150,7 +159,8 @@ def main():
             async def telegram_webhook(request):
                 data = await request.json()
                 update = Update.de_json(data, app.bot)
-                await app.process_update(update)
+                # 放入 PTB 更新队列后立即应答 Telegram，避免用户处理耗时导致 webhook 重试。
+                await app.update_queue.put(update)
                 return web.Response(text="OK")
             
             web_app.router.add_post(f"/{BOT_TOKEN}", telegram_webhook)
@@ -164,7 +174,12 @@ def main():
             # 启动并同步克隆机器人
             await sync_cloned_bots()
             
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await app.stop()
+                await app.shutdown()
+                await runner.cleanup()
 
         asyncio.run(run_webhook())
     else:
